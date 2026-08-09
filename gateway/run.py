@@ -495,6 +495,7 @@ def _format_exec_approval_fallback(
     description: str,
     command_prefix: str,
     *,
+    approval_id: str = "",
     allow_permanent: bool = True,
     allow_session: bool = True,
     smart_denied: bool = False,
@@ -505,14 +506,19 @@ def _format_exec_approval_fallback(
     if smart_denied:
         heading = "⚠️ **Smart DENY — owner override for one operation:**"
 
-    choices = [f"Reply `{command_prefix}approve` to execute this one operation"]
+    approval_suffix = f" {approval_id}" if approval_id else ""
+    choices = [
+        f"Reply `{command_prefix}approve{approval_suffix}` to execute this one operation"
+    ]
     if not smart_denied and allow_session:
         choices.append(
-            f"`{command_prefix}approve session` to approve this pattern for the session"
+            f"`{command_prefix}approve{approval_suffix} session` to approve this pattern for the session"
         )
         if allow_permanent:
-            choices.append(f"`{command_prefix}approve always` to approve permanently")
-    choices.append(f"`{command_prefix}deny` to cancel")
+            choices.append(
+                f"`{command_prefix}approve{approval_suffix} always` to approve permanently"
+            )
+    choices.append(f"`{command_prefix}deny{approval_suffix}` to cancel")
     return (
         f"{heading}\n```\n{cmd_preview}\n```\nReason: {description}\n\n"
         + ", ".join(choices[:-1]) + f", or {choices[-1]}."
@@ -5099,6 +5105,7 @@ class TurnRunner:
                 cmd,
                 desc,
                 _p,
+                approval_id=approval_data.get("approval_id", ""),
                 allow_permanent=approval_data.get("allow_permanent", True),
                 allow_session=approval_data.get("allow_session", True),
                 smart_denied=approval_data.get("smart_denied", False),
@@ -8693,16 +8700,40 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 _approve_words = {"approve", "yes", "ok", "okay", "confirm", "y", "👍"}
                 _deny_words = {"deny", "no", "reject", "cancel", "n", "👎"}
                 _approval_handler = None
+                _approval_verb = None
                 _normalized_args = ""
-                if _raw_text in _approve_words:
+                _is_signal = event.source.platform == Platform.SIGNAL
+                _signal_match = re.fullmatch(
+                    r"(approve|yes|deny|no)\s+(approval_[a-f0-9]{32})",
+                    _raw_text,
+                ) if _is_signal else None
+                if _signal_match:
+                    _approval_handler = (
+                        self._handle_approve_command
+                        if _signal_match.group(1) in {"approve", "yes"}
+                        else self._handle_deny_command
+                    )
+                    _approval_verb = (
+                        "approve"
+                        if _signal_match.group(1) in {"approve", "yes"}
+                        else "deny"
+                    )
+                    _normalized_args = _signal_match.group(2)
+                elif _is_signal:
+                    _approval_handler = None
+                elif _raw_text in _approve_words:
                     _approval_handler = self._handle_approve_command
+                    _approval_verb = "approve"
                 elif _raw_text in _deny_words:
                     _approval_handler = self._handle_deny_command
+                    _approval_verb = "deny"
                 elif _raw_text in {"always", "approve always", "always approve"}:
                     _approval_handler = self._handle_approve_command
+                    _approval_verb = "approve"
                     _normalized_args = "always"
                 elif _raw_text in {"session", "approve session", "session approve"}:
                     _approval_handler = self._handle_approve_command
+                    _approval_verb = "approve"
                     _normalized_args = "session"
                 if _approval_handler is not None:
                     # Synthesize the canonical "/approve [args]" / "/deny"
@@ -8711,7 +8742,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     # MessageEvent.is_command()/get_command_args() only
                     # recognize the "/" prefix, not the per-platform display
                     # prefix ("!" on Slack/Matrix).
-                    _verb = "approve" if _approval_handler is self._handle_approve_command else "deny"
+                    _verb = _approval_verb
                     _synth = f"/{_verb}"
                     if _normalized_args:
                         _synth = f"{_synth} {_normalized_args}"

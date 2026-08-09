@@ -21,9 +21,9 @@ from gateway.platforms.base import MessageEvent
 from gateway.session import SessionSource
 
 
-def _make_source() -> SessionSource:
+def _make_source(platform: Platform = Platform.TELEGRAM) -> SessionSource:
     return SessionSource(
-        platform=Platform.TELEGRAM,
+        platform=platform,
         user_id="u1",
         chat_id="c1",
         user_name="tester",
@@ -31,10 +31,10 @@ def _make_source() -> SessionSource:
     )
 
 
-def _make_event(text: str) -> MessageEvent:
+def _make_event(text: str, platform: Platform = Platform.TELEGRAM) -> MessageEvent:
     return MessageEvent(
         text=text,
-        source=_make_source(),
+        source=_make_source(platform),
         message_id="m1",
     )
 
@@ -66,11 +66,19 @@ def _make_runner():
     return runner
 
 
+def _make_signal_runner():
+    runner = _make_runner()
+    runner.config.platforms[Platform.SIGNAL] = PlatformConfig(enabled=True)
+    runner.adapters[Platform.SIGNAL] = MagicMock()
+    return runner
+
+
 def _clear_approval_state():
     """Reset all module-level approval state between tests."""
     from tools import approval as mod
     mod._gateway_queues.clear()
     mod._gateway_notify_cbs.clear()
+    mod._resolved_gateway_approvals.clear()
     mod._session_approved.clear()
     mod._permanent_approved.clear()
     mod._pending.clear()
@@ -204,6 +212,56 @@ class TestApproveCommand:
         assert e1.result == "session"
         assert e2.result == "session"
 
+    @pytest.mark.asyncio
+    async def test_signal_approve_requires_and_matches_immutable_id(self):
+        from tools.approval import _ApprovalEntry, _gateway_queues
+
+        runner = _make_signal_runner()
+        source = _make_source(Platform.SIGNAL)
+        session_key = runner._session_key_for_source(source)
+        entry = _ApprovalEntry({"command": "test"})
+        _gateway_queues[session_key] = [entry]
+
+        missing = await runner._handle_approve_command(
+            _make_event("/approve", Platform.SIGNAL)
+        )
+        wrong = await runner._handle_approve_command(
+            _make_event(
+                "/approve approval_00000000000000000000000000000000",
+                Platform.SIGNAL,
+            )
+        )
+        assert "required" in missing.lower()
+        assert "nothing was executed" in wrong.lower()
+        assert not entry.event.is_set()
+
+        result = await runner._handle_approve_command(
+            _make_event(f"/approve {entry.approval_id}", Platform.SIGNAL)
+        )
+        assert "exact request" in result.lower()
+        assert entry.event.is_set()
+        assert entry.result == "once"
+
+    @pytest.mark.asyncio
+    async def test_signal_replay_cannot_resolve_later_request(self):
+        from tools.approval import _ApprovalEntry, _gateway_queues
+
+        runner = _make_signal_runner()
+        source = _make_source(Platform.SIGNAL)
+        session_key = runner._session_key_for_source(source)
+        first = _ApprovalEntry({"command": "first"})
+        _gateway_queues[session_key] = [first]
+        command = f"/approve {first.approval_id}"
+        await runner._handle_approve_command(_make_event(command, Platform.SIGNAL))
+
+        second = _ApprovalEntry({"command": "second"})
+        _gateway_queues[session_key] = [second]
+        replay = await runner._handle_approve_command(
+            _make_event(command, Platform.SIGNAL)
+        )
+        assert "already recorded" in replay.lower()
+        assert not second.event.is_set()
+
 
 # ------------------------------------------------------------------
 # /deny command
@@ -254,6 +312,26 @@ class TestDenyCommand:
         assert "2 commands" in result
         assert all(e.result == "deny" for e in [e1, e2])
         assert all(e.reason == "wrong directory" for e in [e1, e2])
+
+    @pytest.mark.asyncio
+    async def test_signal_deny_binds_id_and_reason(self):
+        from tools.approval import _ApprovalEntry, _gateway_queues
+
+        runner = _make_signal_runner()
+        source = _make_source(Platform.SIGNAL)
+        session_key = runner._session_key_for_source(source)
+        entry = _ApprovalEntry({"command": "test"})
+        _gateway_queues[session_key] = [entry]
+
+        result = await runner._handle_deny_command(
+            _make_event(
+                f"/deny {entry.approval_id} wrong target",
+                Platform.SIGNAL,
+            )
+        )
+        assert "exact request" in result.lower()
+        assert entry.result == "deny"
+        assert entry.reason == "wrong target"
 
 
 # ------------------------------------------------------------------
