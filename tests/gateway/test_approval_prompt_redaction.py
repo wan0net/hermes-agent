@@ -154,6 +154,19 @@ class TestApprovalCommandWiring:
 
 
 class TestApprovalTextFallbackContract:
+    def test_immutable_id_is_bound_into_every_text_choice(self):
+        from gateway.run import _format_exec_approval_fallback
+
+        approval_id = "approval_0123456789abcdef0123456789abcdef"
+        text = _format_exec_approval_fallback(
+            "rm -rf /", "dangerous deletion", "/",
+            approval_id=approval_id,
+        )
+        assert f"`/approve {approval_id}`" in text
+        assert f"`/approve {approval_id} session`" in text
+        assert f"`/approve {approval_id} always`" in text
+        assert f"`/deny {approval_id}`" in text
+
     def test_smart_deny_only_advertises_one_operation(self):
         from gateway.run import _format_exec_approval_fallback
 

@@ -5202,7 +5202,8 @@ class GatewaySlashCommandsMixin:
         session_key = self._session_key_for_source(source)
 
         from tools.approval import (
-            resolve_gateway_approval, has_blocking_approval,
+            resolve_gateway_approval, resolve_gateway_approval_cas,
+            has_blocking_approval,
         )
 
         if not has_blocking_approval(session_key):
@@ -5211,8 +5212,48 @@ class GatewaySlashCommandsMixin:
                 return t("gateway.approval_expired")
             return t("gateway.approve.no_pending")
 
-        # Parse args: support "all", "all session", "all always", "session", "always"
+        # Signal is an asynchronous channel: a delayed reply must name the
+        # exact immutable approval it intends to resolve. Other interactive
+        # platforms retain their existing command forms.
         args = event.get_command_args().strip().lower().split()
+        if source.platform == Platform.SIGNAL:
+            if not args or not re.fullmatch(r"approval_[a-f0-9]{32}", args[0]):
+                return "Approval ID required. Use the exact `/approve approval_…` command from the request."
+            approval_id = args.pop(0)
+            if "all" in args:
+                return "Signal approvals can resolve only one immutable request at a time."
+
+            if any(a in {"always", "permanent", "permanently"} for a in args):
+                choice = "always"
+            elif any(a in {"session", "ses"} for a in args):
+                choice = "session"
+            elif args:
+                return "Unknown approval option. Use the exact command from the request."
+            else:
+                choice = "once"
+
+            resolution = resolve_gateway_approval_cas(
+                session_key, choice, approval_id
+            )
+            if resolution.get("status") not in {"resolved", "already_resolved"}:
+                logger.warning(
+                    "Signal approval rejected: session=%s approval_id=%s status=%s",
+                    session_key, approval_id, resolution.get("status"),
+                )
+                return "That approval is stale, expired, or does not match the pending request. Nothing was executed."
+            if resolution.get("status") == "already_resolved":
+                return "That exact approval was already recorded; no second action was taken."
+
+            _adapter = self.adapters.get(source.platform)
+            if _adapter:
+                _adapter.resume_typing_for_chat(source.chat_id)
+            logger.info(
+                "Signal approval resolved: session=%s approval_id=%s choice=%s",
+                session_key, approval_id, choice,
+            )
+            return "Approved this exact request; resuming."
+
+        # Parse args: support "all", "all session", "all always", "session", "always"
         resolve_all = "all" in args
         remaining = [a for a in args if a != "all"]
 
@@ -5251,7 +5292,8 @@ class GatewaySlashCommandsMixin:
         session_key = self._session_key_for_source(source)
 
         from tools.approval import (
-            resolve_gateway_approval, has_blocking_approval,
+            resolve_gateway_approval, resolve_gateway_approval_cas,
+            has_blocking_approval,
         )
 
         if not has_blocking_approval(session_key):
@@ -5265,6 +5307,31 @@ class GatewaySlashCommandsMixin:
         # captured verbatim as the optional deny reason relayed to the agent.
         raw_args = event.get_command_args().strip()
         tokens = raw_args.split()
+        if source.platform == Platform.SIGNAL:
+            if not tokens or not re.fullmatch(r"approval_[a-f0-9]{32}", tokens[0].lower()):
+                return "Approval ID required. Use the exact `/deny approval_…` command from the request."
+            approval_id = tokens[0].lower()
+            reason = raw_args[len(tokens[0]):].strip()[:280] or None
+            resolution = resolve_gateway_approval_cas(
+                session_key, "deny", approval_id, reason=reason,
+            )
+            if resolution.get("status") not in {"resolved", "already_resolved"}:
+                logger.warning(
+                    "Signal denial rejected: session=%s approval_id=%s status=%s",
+                    session_key, approval_id, resolution.get("status"),
+                )
+                return "That approval is stale, expired, or does not match the pending request. Nothing changed."
+            if resolution.get("status") == "already_resolved":
+                return "That exact denial was already recorded; no second action was taken."
+            _adapter = self.adapters.get(source.platform)
+            if _adapter:
+                _adapter.resume_typing_for_chat(source.chat_id)
+            logger.info(
+                "Signal denial resolved: session=%s approval_id=%s reason=%s",
+                session_key, approval_id, bool(reason),
+            )
+            return "Denied this exact request."
+
         resolve_all = bool(tokens) and tokens[0].lower() == "all"
         if resolve_all:
             reason = raw_args[len(tokens[0]):].strip()
